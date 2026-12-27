@@ -7,7 +7,9 @@ derives the same EVM blocks from it. There are no reorgs. The validators vote on
 own set. Validators also vote on the resulting
 state, and a node whose state is wrong stops.
 
-200,000 TPS.
+Consensus alone orders 200,000 transactions per second in [benchmarks](BENCHMARKS.md). The whole
+chain, including execution, handled about 8,000 ERC20 transfers per second with all validators on
+one laptop.
 
 > Experimental and unaudited. Do not secure anything of value with it.
 
