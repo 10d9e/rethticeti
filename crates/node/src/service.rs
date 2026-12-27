@@ -282,6 +282,7 @@ where
     /// Returns whether we are too far behind to use the blocks.
     fn process(&mut self, peer: PeerId, blocks: Vec<SignedBlock>) -> Result<bool, ConsensusFault> {
         let result = self.consensus.process_blocks(now_ms(), blocks)?;
+        self.payload.on_accepted(&result.accepted);
         if let Some(err) = result.invalid.first() {
             warn!(target: "mysticeti", %peer, %err, "Peer sent an invalid block");
             self.network

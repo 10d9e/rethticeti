@@ -72,6 +72,9 @@ pub trait PayloadSource {
         None
     }
 
+    /// Called for blocks of other authorities that became part of the DAG.
+    fn on_accepted(&mut self, _blocks: &[VerifiedBlock]) {}
+
     /// Called for every new commit, in order.
     fn on_commit(&mut self, _commit: &CommittedSubDag) {}
 }

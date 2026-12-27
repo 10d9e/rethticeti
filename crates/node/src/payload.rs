@@ -4,7 +4,7 @@ use crate::executor::ExecutionStatus;
 use alloy_eips::eip2718::Encodable2718;
 use alloy_primitives::{Address, Bytes, TxHash, keccak256};
 use mysticeti_consensus::{
-    AuthorityIndex, CommittedSubDag, PayloadSource, ProtocolParams, Round, StateVote,
+    AuthorityIndex, CommittedSubDag, PayloadSource, ProtocolParams, Round, StateVote, VerifiedBlock,
 };
 use reth_ethereum::pool::{PoolTransaction, TransactionPool, ValidPoolTransaction};
 use std::{
@@ -13,6 +13,9 @@ use std::{
 };
 use tokio::sync::watch;
 
+/// How long to wait for the validator that a transaction was submitted to. Longer than it takes until
+/// its block arrives, even across continents.
+const ASSIGNED_AFTER: Duration = Duration::from_millis(300);
 /// How long the validators responsible for a transaction get before others take over.
 const TAKEOVER_AFTER: Duration = Duration::from_secs(2);
 /// Number of rounds until responsibility moves on to the next validator.
@@ -25,9 +28,11 @@ const REPROPOSE_AFTER_COMMITS: u64 = 4;
 
 /// [`PayloadSource`] backed by the transaction pool.
 ///
-/// Transactions reach all validators through gossip. To avoid that all of them propose the same
-/// ones, a validator only proposes transactions that were submitted to it directly or whose
-/// sender is assigned to it. Everything else is a fallback in case those validators are down.
+/// Transactions reach all validators through gossip, but ideally only one of them proposes each. The
+/// validator that a transaction was submitted to does so at once. If it was submitted to an
+/// observer, the validator that its sender is assigned to follows after [`ASSIGNED_AFTER`], and in
+/// case that one is down, the others take turns after [`TAKEOVER_AFTER`]. Nobody proposes what is
+/// already in a block of somebody else.
 pub(crate) struct PoolPayload<Pool> {
     pub(crate) pool: Pool,
     pub(crate) authority: AuthorityIndex,
@@ -37,11 +42,12 @@ pub(crate) struct PoolPayload<Pool> {
     in_flight: InFlight,
 }
 
-/// Transactions in our own recent blocks.
+/// Transactions in recent DAG blocks of all validators.
 #[derive(Default)]
 struct InFlight {
+    /// The round of the last block that a transaction was in.
     proposed: HashMap<TxHash, Round>,
-    /// Transactions of our committed blocks by commit index.
+    /// Transactions of committed blocks by commit index.
     committed: VecDeque<(u64, Vec<TxHash>)>,
     last_commit: u64,
 }
@@ -65,7 +71,12 @@ impl<Pool> PoolPayload<Pool> {
         }
     }
 
+    /// Whether it is up to us to propose a transaction that was submitted to another node `age`
+    /// ago.
     fn is_responsible(&self, sender: &Address, round: Round, age: Duration) -> bool {
+        if age < ASSIGNED_AFTER {
+            return false;
+        }
         let primary = u64::from_be_bytes(keccak256(sender)[..8].try_into().expect("8 bytes"));
         let shift = if age < TAKEOVER_AFTER {
             0
@@ -101,6 +112,20 @@ impl InFlight {
         }
         self.proposed
             .retain(|_, proposed| *proposed + 2 * gc_depth > round);
+    }
+
+    fn add(&mut self, round: Round, transactions: &[Bytes]) {
+        // The hash of an EIP-2718 transaction is the hash of its encoding.
+        let hashes = transactions.iter().map(keccak256);
+        self.proposed.extend(hashes.map(|hash| (hash, round)));
+    }
+
+    fn on_commit(&mut self, commit: &CommittedSubDag) {
+        self.last_commit = commit.record.index;
+        let transactions: Vec<_> = commit.transactions().map(keccak256).collect();
+        if !transactions.is_empty() {
+            self.committed.push_back((self.last_commit, transactions));
+        }
     }
 }
 
@@ -143,20 +168,18 @@ where
         self.executed.borrow().state
     }
 
-    fn on_commit(&mut self, commit: &CommittedSubDag) {
-        self.in_flight.last_commit = commit.record.index;
-        let hashes: Vec<_> = commit
-            .blocks
-            .iter()
-            .filter(|block| block.author == self.authority)
-            // The hash of an EIP-2718 transaction is the hash of its encoding.
-            .flat_map(|block| block.transactions.iter().map(keccak256))
-            .collect();
-        if !hashes.is_empty() {
-            self.in_flight
-                .committed
-                .push_back((commit.record.index, hashes));
+    fn on_accepted(&mut self, blocks: &[VerifiedBlock]) {
+        for block in blocks {
+            self.in_flight.add(block.round, &block.transactions);
         }
+    }
+
+    fn on_commit(&mut self, commit: &CommittedSubDag) {
+        self.in_flight.on_commit(commit);
+        // Also needed while we do not propose anything, for example during sync.
+        let executed = self.executed.borrow().commit;
+        self.in_flight
+            .release(commit.record.leader.round, executed, self.params.gc_depth);
     }
 }
 
@@ -178,6 +201,12 @@ impl<P: PayloadSource> PayloadSource for NodePayload<P> {
         match self {
             Self::Validator(payload) => payload.state_vote(),
             Self::Observer => None,
+        }
+    }
+
+    fn on_accepted(&mut self, blocks: &[VerifiedBlock]) {
+        if let Self::Validator(payload) = self {
+            payload.on_accepted(blocks);
         }
     }
 
@@ -206,20 +235,37 @@ mod tests {
                 .filter(|payload| payload.is_responsible(sender, round, age))
                 .map(|payload| payload.authority)
                 .collect();
-            assert_eq!(all.len(), 1);
-            all[0]
+            assert!(all.len() <= 1);
+            all.first().copied()
         };
         for byte in 0..32 {
             let sender = Address::repeat_byte(byte);
-            let primary = responsible(&sender, 0, Duration::ZERO);
-            assert_eq!(primary, responsible(&sender, 1000, Duration::ZERO));
+            // The validator it was submitted to goes first.
+            assert_eq!(responsible(&sender, 0, Duration::ZERO), None);
+            let primary = responsible(&sender, 0, ASSIGNED_AFTER);
+            assert!(primary.is_some());
+            assert_eq!(primary, responsible(&sender, 1000, ASSIGNED_AFTER));
             // Every validator gets its turn once the primary has had enough time.
             let mut turns: Vec<_> = (0..4)
                 .map(|turn| responsible(&sender, turn * TAKEOVER_ROUNDS, TAKEOVER_AFTER))
                 .collect();
             turns.sort_unstable();
-            assert_eq!(turns, [0, 1, 2, 3]);
+            assert_eq!(turns, [0, 1, 2, 3].map(Some));
         }
+    }
+
+    #[test]
+    fn transactions_in_blocks_of_others_are_in_flight() {
+        let tx = Bytes::from_static(b"tx");
+        let mut in_flight = InFlight::default();
+        in_flight.add(10, std::slice::from_ref(&tx));
+        assert!(in_flight.proposed.contains_key(&keccak256(&tx)));
+        // In a newer block, too, so it can still be committed.
+        in_flight.add(100, std::slice::from_ref(&tx));
+        in_flight.release(150, 0, 64);
+        assert!(in_flight.proposed.contains_key(&keccak256(&tx)));
+        in_flight.release(300, 0, 64);
+        assert!(in_flight.proposed.is_empty());
     }
 
     #[test]
