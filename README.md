@@ -222,3 +222,8 @@ equivocating validators in simulated time. Failures print the seed that reproduc
 
 Change the `tag` of all reth dependencies in `Cargo.toml` and copy the `[patch]` sections from
 reth's `Cargo.toml` of that version; Cargo does not inherit them. v2.12 needs Rust 1.100.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT)
+at your option.
