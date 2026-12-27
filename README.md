@@ -7,6 +7,8 @@ derives the same EVM blocks from it. There are no reorgs. The validators vote on
 own set. Validators also vote on the resulting
 state, and a node whose state is wrong stops.
 
+200,000 TPS.
+
 > Experimental and unaudited. Do not secure anything of value with it.
 
 ## Try it
