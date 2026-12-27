@@ -1,0 +1,80 @@
+# A test network: 4 validators and 1 observer.
+#
+#   docker compose up --build --wait     JSON-RPC on http://127.0.0.1:8545 to 8549
+#   docker compose down                  stop; add -v to also delete the chain and its keys
+#
+# RPC_PORT_<i> changes the host port of a node (0 picks a free one). NETWORK_DELAY="50ms 5ms" adds
+# that latency (and jitter) to everything the nodes send. NODE_ARGS is passed to every node.
+#
+# All nodes can read each other's keys, and the genesis funds publicly known accounts. For testing
+# only.
+name: rethticeti
+
+x-node: &node
+  image: rethticeti
+  build: .
+  entrypoint: [run-node.sh]
+  # Lets run-node.sh set NETWORK_DELAY.
+  cap_add: [NET_ADMIN]
+  environment:
+    NETWORK_DELAY: ${NETWORK_DELAY:-}
+    NODE_ARGS: ${NODE_ARGS:-}
+  depends_on:
+    genesis:
+      condition: service_completed_successfully
+  healthcheck:
+    test: [CMD, healthcheck.sh]
+    interval: 2s
+    timeout: 3s
+    retries: 30
+  stop_grace_period: 30s
+
+services:
+  # Creates keys and the genesis file on the first start.
+  genesis:
+    image: rethticeti
+    build: .
+    entrypoint: [sh, -c]
+    command:
+      - >-
+        test -e /network/testnet || rethticeti-testnet --out /network/testnet
+        --validators 4 --observers 1 --host-prefix node --base-port 30303
+    volumes: [network:/network]
+
+  node0:
+    <<: *node
+    command: ["0"]
+    ports: ["127.0.0.1:${RPC_PORT_0:-8545}:8545"]
+    volumes: [network:/network:ro, node0:/data]
+
+  node1:
+    <<: *node
+    command: ["1"]
+    ports: ["127.0.0.1:${RPC_PORT_1:-8546}:8545"]
+    volumes: [network:/network:ro, node1:/data]
+
+  node2:
+    <<: *node
+    command: ["2"]
+    ports: ["127.0.0.1:${RPC_PORT_2:-8547}:8545"]
+    volumes: [network:/network:ro, node2:/data]
+
+  node3:
+    <<: *node
+    command: ["3"]
+    ports: ["127.0.0.1:${RPC_PORT_3:-8548}:8545"]
+    volumes: [network:/network:ro, node3:/data]
+
+  node4:
+    <<: *node
+    command: ["4"]
+    ports: ["127.0.0.1:${RPC_PORT_4:-8549}:8545"]
+    volumes: [network:/network:ro, node4:/data]
+
+volumes:
+  network:
+  node0:
+  node1:
+  node2:
+  node3:
+  node4:

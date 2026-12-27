@@ -1,0 +1,77 @@
+[workspace]
+members = ["crates/consensus", "crates/node"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+license = "MIT OR Apache-2.0"
+
+[workspace.lints.rust]
+unreachable_pub = "warn"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[workspace.dependencies]
+mysticeti-consensus = { path = "crates/consensus" }
+
+# reth SDK. All reth crates must come from the same tag.
+reth-ethereum = { git = "https://github.com/paradigmxyz/reth", tag = "v2.11.0", features = ["cli", "full", "node", "network", "pool", "provider", "rpc", "evm", "consensus", "jemalloc", "asm-keccak"] }
+reth-payload-primitives = { git = "https://github.com/paradigmxyz/reth", tag = "v2.11.0" }
+reth-network-peers = { git = "https://github.com/paradigmxyz/reth", tag = "v2.11.0" }
+
+alloy-consensus = "2.5.0"
+alloy-eips = "2.5.0"
+alloy-genesis = "2.5.0"
+alloy-primitives = { version = "1.6.1", features = ["map-foldhash", "rlp", "serde"] }
+alloy-rlp = { version = "0.3.16", features = ["derive"] }
+
+clap = { version = "4", features = ["derive"] }
+ed25519-dalek = "3.0.0"
+eyre = "0.6"
+futures = "0.3"
+jsonrpsee = { version = "0.26.0", features = ["server", "macros"] }
+rand = "0.9"
+rayon = "1.7"
+redb = "5.0.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3.20"
+thiserror = "2.0"
+tokio = { version = "1", features = ["sync", "time", "macros", "rt-multi-thread"] }
+tokio-stream = "0.1"
+tracing = "0.1"
+
+[profile.dev]
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
+
+# Hashing and signature checks dominate the simulation tests.
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+# The simulator runs thousands of rounds of this crate.
+[profile.dev.package.mysticeti-consensus]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
+
+# Cargo does not inherit `[patch]` sections from git dependencies, so the patches reth v2.11.0
+# builds against have to be repeated here. Keep in sync with reth's Cargo.toml when upgrading.
+[patch."https://github.com/alloy-rs/evm2"]
+evm2 = { git = "https://github.com/DaniPopes/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475" }
+evm2-inspectors = { git = "https://github.com/DaniPopes/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475" }
+evm2-jit = { git = "https://github.com/DaniPopes/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475" }
+
+[patch.crates-io]
+reth-codecs = { git = "https://github.com/paradigmxyz/reth-core", rev = "275ce4cf5befeb9f1e8acd935ff2882d2d25fc61" }
+reth-codecs-derive = { git = "https://github.com/paradigmxyz/reth-core", rev = "275ce4cf5befeb9f1e8acd935ff2882d2d25fc61" }
+reth-primitives-traits = { git = "https://github.com/paradigmxyz/reth-core", rev = "275ce4cf5befeb9f1e8acd935ff2882d2d25fc61" }
+reth-rpc-traits = { git = "https://github.com/paradigmxyz/reth-core", rev = "275ce4cf5befeb9f1e8acd935ff2882d2d25fc61" }
+reth-zstd-compressors = { git = "https://github.com/paradigmxyz/reth-core", rev = "275ce4cf5befeb9f1e8acd935ff2882d2d25fc61" }
