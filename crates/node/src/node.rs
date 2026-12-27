@@ -3,6 +3,7 @@
 use crate::{
     add_ons::MysticetiAddOns,
     network::{ConsensusProtocol, MysticetiNetworkBuilder},
+    pool::MysticetiPoolBuilder,
     validation::MysticetiConsensusBuilder,
 };
 use eyre::ensure;
@@ -18,9 +19,7 @@ use reth_ethereum::{
             components::{ComponentsBuilder, NoopPayloadServiceBuilder},
         },
         core::node_config::NodeConfig,
-        node::{
-            EthereumAddOns, EthereumEthApiBuilder, EthereumExecutorBuilder, EthereumPoolBuilder,
-        },
+        node::{EthereumAddOns, EthereumEthApiBuilder, EthereumExecutorBuilder},
     },
 };
 use std::path::PathBuf;
@@ -82,7 +81,7 @@ pub struct MysticetiNode {
 /// Ethereum's components, except for those that Mysticeti replaces.
 pub type MysticetiComponents<N> = ComponentsBuilder<
     N,
-    EthereumPoolBuilder,
+    MysticetiPoolBuilder,
     // Blocks are derived from commits, never built on request.
     NoopPayloadServiceBuilder,
     MysticetiNetworkBuilder,
@@ -119,6 +118,7 @@ impl MysticetiNode {
         >,
     {
         EthereumNode::components::<N>()
+            .pool(MysticetiPoolBuilder)
             .payload(NoopPayloadServiceBuilder::default())
             .network(MysticetiNetworkBuilder {
                 protocol: self.protocol.clone(),

@@ -18,6 +18,7 @@ mod executor;
 mod network;
 mod node;
 mod payload;
+mod pool;
 mod rpc;
 mod service;
 mod validation;
@@ -31,6 +32,7 @@ pub use network::{
     MysticetiNetworkBuilder,
 };
 pub use node::{MysticetiArgs, MysticetiComponents, MysticetiNode};
+pub use pool::MysticetiPoolBuilder;
 pub use rpc::{MysticetiApiServer, RpcBlockRef, RpcCommit, RpcStatus, RpcValidator};
 pub use validation::{MysticetiBlockConsensus, MysticetiConsensusBuilder};
 pub use validators::{VALIDATOR_SET_ADDRESS, validator_set_account};

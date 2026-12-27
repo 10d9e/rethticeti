@@ -67,7 +67,8 @@ handle.wait_for_node_exit().await
 
 | Part | Ethereum node | `MysticetiNode` |
 | --- | --- | --- |
-| Pool, EVM | `EthereumPoolBuilder`, `EthereumExecutorBuilder` | the same |
+| EVM | `EthereumExecutorBuilder` | the same |
+| Pool | `EthereumPoolBuilder` | `MysticetiPoolBuilder` |
 | Consensus | `EthereumConsensusBuilder` | `MysticetiConsensusBuilder` |
 | Network | `EthereumNetworkBuilder` | `MysticetiNetworkBuilder` |
 | Payload builder | `BasicPayloadServiceBuilder` | none, blocks are derived from commits |
