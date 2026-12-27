@@ -3,14 +3,18 @@
 //! Every node derives the blocks independently. Block contents must therefore depend on nothing
 //! but the commit and the parent block: no clocks, no pool, no local configuration.
 
-use crate::{config::ChainConfig, cursor::CommitCursor};
+use crate::{
+    config::ChainConfig,
+    cursor::CommitCursor,
+    epoch::{Epoch, Epochs},
+    service::Progress,
+    validators::VALIDATOR_SET_ADDRESS,
+};
 use alloy_consensus::BlockHeader as _;
 use alloy_eips::eip2718::{Decodable2718, Encodable2718};
-use alloy_primitives::{B256, Bytes, keccak256};
+use alloy_primitives::{B256, Bytes, U256, keccak256};
 use eyre::{WrapErr, bail, ensure, eyre};
-use mysticeti_consensus::{
-    AuthorityIndex, CommittedSubDag, DagStore, RedbStore, StateTally, StateVote,
-};
+use mysticeti_consensus::{AuthorityIndex, CommittedSubDag, DagStore, StateTally, StateVote};
 use rayon::prelude::*;
 use reth_ethereum::{
     EthPrimitives, TransactionSigned,
@@ -23,13 +27,13 @@ use reth_ethereum::{
     },
     node::{EthEngineTypes, api::ConsensusEngineHandle},
     primitives::{Block as _, Recovered, SealedBlock, SealedHeader, SignedTransaction},
-    provider::BlockReaderIdExt,
+    provider::{BlockReaderIdExt, ProviderError},
     rpc::types::engine::{ForkchoiceState, PayloadStatusEnum},
     storage::{StateProvider, StateProviderFactory},
 };
 use reth_payload_primitives::PayloadTypes;
 use std::{sync::Arc, time::Instant};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
 type Block = reth_ethereum::Block;
@@ -52,18 +56,28 @@ pub(crate) struct ExecutionStatus {
     pub(crate) contradicting: Vec<AuthorityIndex>,
 }
 
+/// Channels that connect the executor to the consensus service.
+pub(crate) struct ExecutorChannels {
+    /// Tells the consensus service to enter a new epoch.
+    pub(crate) epoch_started: mpsc::UnboundedSender<Arc<Epoch>>,
+    pub(crate) committed: watch::Receiver<Progress>,
+    /// Updated after each executed commit.
+    pub(crate) executed: watch::Sender<ExecutionStatus>,
+}
+
 /// Executes commits in order and makes the resulting blocks canonical.
 pub(crate) struct CommitExecutor<Provider, Evm> {
     provider: Provider,
     evm_config: Evm,
     engine: ConsensusEngineHandle<EthEngineTypes>,
-    store: Arc<RedbStore>,
     config: ChainConfig,
-    /// Index of the newest commit in `store`.
-    committed: watch::Receiver<u64>,
-    /// Updated after each executed commit.
-    executed: watch::Sender<ExecutionStatus>,
+    epochs: Epochs,
+    epoch: Arc<Epoch>,
+    channels: ExecutorChannels,
+    /// Only counts votes of the current epoch.
     tally: StateTally,
+    /// Highest attested block in any epoch.
+    attested: Option<u64>,
     /// Votes in commits up to this one do not count.
     ignore_votes_until: u64,
     /// Hash of the highest attested block, zero if unknown.
@@ -84,20 +98,21 @@ where
         provider: Provider,
         evm_config: Evm,
         engine: ConsensusEngineHandle<EthEngineTypes>,
-        store: Arc<RedbStore>,
         config: ChainConfig,
-        committed: watch::Receiver<u64>,
-        executed: watch::Sender<ExecutionStatus>,
+        epochs: Epochs,
+        channels: ExecutorChannels,
     ) -> Self {
+        let epoch = epochs.current();
         Self {
-            tally: StateTally::new(config.committee.clone()),
+            tally: StateTally::new(epoch.committee.clone()),
+            attested: None,
+            epochs,
+            epoch,
             provider,
             evm_config,
             engine,
-            store,
             config,
-            committed,
-            executed,
+            channels,
             ignore_votes_until: 0,
             finalized: B256::ZERO,
         }
@@ -124,12 +139,14 @@ where
         let mut next_index = cursor.commit.max(1);
         // If the consensus database was lost, consensus starts over behind the EVM state. Commits
         // up to that point must not count as backlog, or sync would wait for us forever.
-        self.executed
+        self.channels
+            .executed
             .send_modify(|status| status.commit = next_index - 1);
         loop {
-            let committed = *self.committed.borrow_and_update();
-            while next_index <= committed {
+            let committed = *self.channels.committed.borrow_and_update();
+            while committed.epoch == self.epoch.number && next_index <= committed.commit {
                 let commit = self
+                    .epoch
                     .store
                     .sub_dag(next_index)?
                     .ok_or_else(|| eyre!("commit {next_index} is missing"))?;
@@ -147,13 +164,13 @@ where
                     self.make_canonical(head.hash()).await?;
                 }
                 self.execute(&commit, &mut head, &mut cursor).await?;
-                self.executed.send_replace(ExecutionStatus {
+                self.channels.executed.send_replace(ExecutionStatus {
                     commit: next_index,
                     state: Some(StateVote {
                         height: head.number(),
                         digest: head.hash(),
                     }),
-                    attested: self.tally.attested(),
+                    attested: self.attested,
                     contradicting: self
                         .tally
                         .contradicting()
@@ -161,8 +178,10 @@ where
                         .collect(),
                 });
                 next_index += 1;
+                // Commits after this one are void if it changed the validators.
+                self.start_next_epoch(&head)?;
             }
-            if self.committed.changed().await.is_err() {
+            if self.channels.committed.changed().await.is_err() {
                 return Ok(());
             }
         }
@@ -174,7 +193,6 @@ where
         if commit.record.index <= self.ignore_votes_until {
             return Ok(false);
         }
-        let attested = self.tally.attested();
         let known: Vec<_> = self
             .tally
             .contradicting()
@@ -197,7 +215,7 @@ where
                 "refusing to execute commit {}, because this node's EVM state differs from that \
                  of too many validators. Make sure that it runs the same version with the same \
                  genesis file. If only this node is affected, delete all of its data except for \
-                 mysticeti.redb to execute the chain again. Otherwise see 'Diverging validators' in \
+                 the mysticeti directory to execute the chain again. Otherwise see 'Diverging validators' in \
                  the README",
                 commit.record.index
             )
@@ -206,15 +224,35 @@ where
         let Some(height) = self
             .tally
             .attested()
-            .filter(|_| self.tally.attested() != attested)
+            .filter(|height| Some(*height) > self.attested)
         else {
             return Ok(false);
         };
+        self.attested = Some(height);
         self.finalized = self
             .provider
             .block_hash(height)?
             .ok_or_else(|| eyre!("attested block {height} is missing"))?;
         Ok(true)
+    }
+
+    fn start_next_epoch(&mut self, head: &SealedHeader) -> eyre::Result<()> {
+        let state = self.provider.state_by_block_hash(head.hash())?;
+        let next = self.epochs.advance(head.header(), |slot| {
+            Ok(validator_storage(state.as_ref(), slot)?)
+        })?;
+        if let Some(epoch) = next {
+            info!(
+                target: "mysticeti::exec",
+                epoch = epoch.number, validators = epoch.validators.len(),
+                first_commit = epoch.committee.first_commit(), "Validator set changed"
+            );
+            self.tally = StateTally::new(epoch.committee.clone());
+            self.epoch = epoch.clone();
+            // Fails if the node is shutting down.
+            let _ = self.channels.epoch_started.send(epoch);
+        }
+        Ok(())
     }
 
     fn resume_point(&self, head: &SealedHeader) -> eyre::Result<CommitCursor> {
@@ -290,7 +328,7 @@ where
         ));
         let attributes = NextBlockEnvAttributes {
             timestamp: (record.timestamp_ms / 1000).max(parent.timestamp()),
-            suggested_fee_recipient: self.config.fee_recipient(record.leader.author),
+            suggested_fee_recipient: self.epoch.fee_recipient(record.leader.author),
             // Not biasable by a single validator beyond withholding its own leader block.
             prev_randao: keccak256([b"randao".as_slice(), commit.digest.as_slice()].concat()),
             gas_limit: parent.gas_limit(),
@@ -382,6 +420,16 @@ where
         );
         Ok(())
     }
+}
+
+/// Reads a storage slot of the validator contract.
+pub(crate) fn validator_storage(
+    state: &dyn StateProvider,
+    slot: B256,
+) -> Result<U256, ProviderError> {
+    Ok(state
+        .storage(VALIDATOR_SET_ADDRESS, slot)?
+        .unwrap_or_default())
 }
 
 /// Decodes transactions and recovers their senders. Undecodable ones and blob transactions become

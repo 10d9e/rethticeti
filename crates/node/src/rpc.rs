@@ -1,15 +1,16 @@
 //! The `mysticeti_` RPC namespace.
 
-use crate::{config::ChainConfig, executor::ExecutionStatus, network::ConsensusPeers};
+use crate::{
+    epoch::Epochs, executor::ExecutionStatus, network::ConsensusPeers, service::ServiceStatus,
+};
 use alloy_primitives::{Address, B256};
 use jsonrpsee::{
     core::RpcResult,
     proc_macros::rpc,
     types::{ErrorObjectOwned, error::INTERNAL_ERROR_CODE},
 };
-use mysticeti_consensus::{BlockRef, ConsensusStatus, DagStore, RedbStore};
+use mysticeti_consensus::BlockRef;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
 use tokio::sync::watch;
 
 /// Read-only access to the consensus layer.
@@ -19,7 +20,7 @@ pub trait MysticetiApi {
     #[method(name = "status")]
     fn status(&self) -> RpcResult<RpcStatus>;
 
-    /// The validator set.
+    /// The current validators.
     #[method(name = "committee")]
     fn committee(&self) -> RpcResult<Vec<RpcValidator>>;
 
@@ -31,6 +32,8 @@ pub trait MysticetiApi {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RpcStatus {
+    /// Number of the current validator set. The one from genesis has number 0.
+    pub epoch: u64,
     /// Position in the committee, or `null` for nodes that only observe.
     pub authority: Option<u32>,
     pub round: u64,
@@ -53,6 +56,7 @@ pub struct RpcStatus {
 pub struct RpcValidator {
     pub index: u32,
     pub public_key: B256,
+    pub operator: Address,
     pub stake: u64,
     pub fee_recipient: Address,
 }
@@ -93,18 +97,21 @@ impl From<BlockRef> for RpcBlockRef {
 }
 
 pub(crate) struct MysticetiRpc {
-    pub(crate) config: ChainConfig,
-    pub(crate) store: Arc<RedbStore>,
+    pub(crate) epochs: Epochs,
     pub(crate) peers: ConsensusPeers,
-    pub(crate) status: watch::Receiver<ConsensusStatus>,
+    pub(crate) status: watch::Receiver<ServiceStatus>,
     pub(crate) executed: watch::Receiver<ExecutionStatus>,
 }
 
 impl MysticetiApiServer for MysticetiRpc {
     fn status(&self) -> RpcResult<RpcStatus> {
-        let status = self.status.borrow().clone();
+        let ServiceStatus {
+            epoch,
+            consensus: status,
+        } = self.status.borrow().clone();
         let executed = self.executed.borrow().clone();
         Ok(RpcStatus {
+            epoch,
             authority: status.authority,
             round: status.round,
             last_proposed_round: status.last_proposed_round,
@@ -120,19 +127,21 @@ impl MysticetiApiServer for MysticetiRpc {
     }
 
     fn committee(&self) -> RpcResult<Vec<RpcValidator>> {
+        let epoch = self.epochs.current();
         Ok((0..)
-            .zip(self.config.committee.authorities())
-            .map(|(index, authority)| RpcValidator {
+            .zip(&epoch.validators)
+            .map(|(index, validator)| RpcValidator {
                 index,
-                public_key: authority.public_key.to_bytes().into(),
-                stake: authority.stake,
-                fee_recipient: self.config.fee_recipient(index),
+                public_key: validator.public_key,
+                operator: validator.operator,
+                stake: validator.stake,
+                fee_recipient: validator.fee_recipient,
             })
             .collect())
     }
 
     fn commit(&self, index: u64) -> RpcResult<Option<RpcCommit>> {
-        let record = self.store.commit(index).map_err(|err| {
+        let record = self.epochs.commit(index).map_err(|err| {
             ErrorObjectOwned::owned(INTERNAL_ERROR_CODE, err.to_string(), None::<()>)
         })?;
         Ok(record.map(|record| RpcCommit {

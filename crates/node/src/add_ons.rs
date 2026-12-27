@@ -2,15 +2,16 @@
 
 use crate::{
     config::{ChainConfig, load_key},
-    executor::{CommitExecutor, ExecutionStatus},
+    epoch::{Epoch, Epochs},
+    executor::{CommitExecutor, ExecutionStatus, ExecutorChannels, validator_storage},
     network::ConsensusProtocol,
     node::MysticetiArgs,
     payload::{NodePayload, PoolPayload},
     rpc::{MysticetiApiServer, MysticetiRpc},
-    service::{Channels, ConsensusService, serve_requests},
+    service::{Channels, ConsensusService, Progress, ServiceStatus, serve_requests},
 };
-use eyre::{WrapErr, ensure, eyre};
-use mysticeti_consensus::{DagConsensus, Mysticeti, RedbStore};
+use eyre::{ensure, eyre};
+use mysticeti_consensus::Mysticeti;
 use reth_ethereum::{
     EthPrimitives,
     chainspec::ChainSpec,
@@ -20,9 +21,11 @@ use reth_ethereum::{
         api::{AddOnsContext, FullNodeComponents, NodeAddOns, NodeTypes},
         builder::rpc::{EngineValidatorAddOn, RethRpcAddOns, RpcContext, RpcHooks},
     },
+    provider::{BlockReaderIdExt, HeaderProvider},
+    storage::StateProviderFactory,
 };
-use std::{fmt::Display, sync::Arc};
-use tokio::sync::watch;
+use std::fmt::Display;
+use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 
 /// Adds consensus and the `mysticeti_` RPC namespace to `Rpc`, the add-ons that serve RPC.
@@ -66,28 +69,41 @@ where
             "MysticetiNode::prepare_config was not called"
         );
         let config = ChainConfig::from_chain_spec(&ctx.config.chain)?;
-        let committee = config.committee.clone();
         let key = self.args.key.as_deref().map(load_key).transpose()?;
 
-        let path = ctx.config.datadir().data_dir().join("mysticeti.redb");
-        let store = RedbStore::open(&path, committee.id())
-            .wrap_err_with(|| format!("cannot open consensus database {}", path.display()))?;
-        let store = Arc::new(store);
-        let consensus = Mysticeti::new(committee.clone(), self.args.timing(), key, store.clone())?;
-        let status = consensus.status();
+        let provider = ctx.node.provider();
+        let head = provider
+            .latest_header()?
+            .ok_or_else(|| eyre!("no genesis block"))?;
+        let state = provider.state_by_block_hash(head.hash())?;
+        let epochs = Epochs::restore(
+            ctx.config.datadir().data_dir().join("mysticeti"),
+            config.clone(),
+            head.header(),
+            |slot| Ok(validator_storage(state.as_ref(), slot)?),
+            |number| {
+                provider
+                    .header_by_number(number)?
+                    .ok_or_else(|| eyre!("header {number} is missing"))
+            },
+        )?;
+        drop(state);
 
         let peers = self.protocol.peers().clone();
         let inbound = self
             .protocol
             .take_inbound()
             .ok_or_else(|| eyre!("this MysticetiNode was launched before"))?;
-        let (committed_tx, committed_rx) = watch::channel(status.last_commit_index);
+        let (committed_tx, committed_rx) = watch::channel(Progress {
+            epoch: 0,
+            commit: 0,
+        });
         let (executed_tx, executed_rx) = watch::channel(ExecutionStatus::default());
-        let (status_tx, status_rx) = watch::channel(status.clone());
+        let (status_tx, status_rx) = watch::channel(ServiceStatus::default());
+        let (epoch_tx, epoch_rx) = mpsc::unbounded_channel();
 
         let api = MysticetiRpc {
-            config: config.clone(),
-            store: store.clone(),
+            epochs: epochs.clone(),
             peers: peers.clone(),
             status: status_rx,
             executed: executed_rx.clone(),
@@ -104,25 +120,40 @@ where
         let engine = ctx.beacon_engine_handle.clone();
         let handle = self.rpc.launch_add_ons(ctx).await?;
 
-        let payload = match status.authority {
-            Some(authority) => {
-                info!(target: "mysticeti", authority, "Running as validator");
-                NodePayload::Validator(PoolPayload::new(
-                    node.pool().clone(),
+        if key.is_none() {
+            warn!(target: "mysticeti", "No validator key, running as observer");
+        }
+        let (pool, executed) = (node.pool().clone(), executed_rx.clone());
+        let timing = self.args.timing();
+        let start_epoch = move |epoch: &Epoch| {
+            let committee = &epoch.committee;
+            let authority = key
+                .as_ref()
+                .and_then(|key| committee.index_of(&key.verifying_key()));
+            info!(
+                target: "mysticeti",
+                epoch = epoch.number, validators = committee.size(), ?authority, "Entering epoch"
+            );
+            if key.is_some() && authority.is_none() {
+                warn!(target: "mysticeti", "Not in the validator set, running as observer");
+            }
+            let payload = match authority {
+                Some(authority) => NodePayload::Validator(PoolPayload::new(
+                    pool.clone(),
                     authority,
                     committee.size(),
                     *committee.params(),
-                    executed_rx.clone(),
-                ))
-            }
-            None => {
-                warn!(target: "mysticeti", "No validator key, running as observer");
-                NodePayload::Observer
-            }
+                    executed.clone(),
+                )),
+                None => NodePayload::Observer,
+            };
+            let key = key.clone().filter(|_| authority.is_some());
+            let consensus = Mysticeti::new(committee.clone(), timing, key, epoch.store.clone())?;
+            Ok((consensus, payload))
         };
         let (service, requests) = ConsensusService::new(
-            consensus,
-            payload,
+            &epochs.current(),
+            start_epoch,
             node.network().clone(),
             peers.clone(),
             inbound,
@@ -130,16 +161,20 @@ where
                 status: status_tx,
                 committed: committed_tx,
                 executed: executed_rx,
+                epochs: epoch_rx,
             },
-        );
+        )?;
         let executor = CommitExecutor::new(
             node.provider().clone(),
             node.evm_config().clone(),
             engine,
-            store.clone(),
             config,
-            committed_rx,
-            executed_tx,
+            epochs.clone(),
+            ExecutorChannels {
+                epoch_started: epoch_tx,
+                committed: committed_rx,
+                executed: executed_tx,
+            },
         )
         .ignore_votes_until(self.args.ignore_state_votes_until);
 
@@ -147,7 +182,7 @@ where
         let tasks = node.task_executor();
         tasks.spawn_critical_blocking_task(
             "mysticeti requests",
-            serve_requests(store, peers, requests),
+            serve_requests(epochs, peers, requests),
         );
         tasks.spawn_critical_blocking_task("mysticeti executor", async move {
             stop_node_on_error(executor.run().await);

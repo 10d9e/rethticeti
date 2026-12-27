@@ -3,7 +3,8 @@
 An EVM chain built with the [reth](https://github.com/paradigmxyz/reth) SDK (v2.11.0) in which
 [Mysticeti](https://arxiv.org/abs/2310.14821), a DAG-based BFT protocol, takes the place of the
 beacon chain. Validators order transactions by jointly building a DAG of signed blocks; every node
-derives the same EVM blocks from it. There are no reorgs. Validators also vote on the resulting
+derives the same EVM blocks from it. There are no reorgs. The validators vote on changes of their
+own set. Validators also vote on the resulting
 state, and a node whose state is wrong stops.
 
 > Experimental and unaudited. Do not secure anything of value with it.
@@ -40,7 +41,7 @@ adds that latency and jitter to everything the nodes send. See `compose.yaml` fo
 ```text
  tx pool ─▶ PoolPayload ─▶ ┌──────────────────┐ commits ┌────────────────┐ newPayload + FCU
                            │ ConsensusService ├────────▶│ CommitExecutor ├─────────────────▶ reth
- peers ◀── mysticeti/2 ──▶ │ : DagConsensus   │ (redb)  └────────────────┘                  engine
+ peers ◀── mysticeti/3 ──▶ │ : DagConsensus   │ (redb)  └────────────────┘                  engine
            over RLPx       └──────────────────┘
 ```
 
@@ -87,6 +88,7 @@ builder
   two nodes that trust each other, the one with the lower node ID dials; the other one only does so
   if it is not connected after 15 seconds. Peers that are silent for 10 seconds are disconnected.
 * `MysticetiAddOns` starts the consensus service, the executor and the `mysticeti_` RPC namespace.
+* `Epochs` finds out from the EVM state which validators are in charge, see below.
 * `CommitExecutor` turns commits into EVM blocks, skipping invalid transactions. Large commits are
   split over several blocks. Without transactions there is one empty block per second.
 
@@ -117,7 +119,7 @@ Votes compare execution between nodes. They do not show which side is right.
 #### Diverging validators
 
 **A single node stopped:** make sure that it runs the right version and genesis file, delete
-everything in its data directory *except* `mysticeti.redb` (and keys, if you keep them there), and
+everything in its data directory *except* the `mysticeti` directory (and keys, if you keep them there), and
 start it. It executes the chain again.
 
 **The chain stopped**, because more than a third of the stake was wrong: some nodes stop with the
@@ -127,13 +129,44 @@ needs `--mysticeti.ignore-state-votes-until <commit>`, with a commit some hundre
 the error message. Votes up to there are not checked, so choose it no higher than necessary. Nodes
 that replay the chain later need the option, too.
 
+### Changing validators
+
+The contract `contracts/src/ValidatorSet.sol` is part of the genesis state, at
+`0x4d79737469636574690000000000000000000001`. Each validator has an *operator*, an ordinary account
+that votes for it. Changes apply as soon as operators with a quorum of the stake (more than two
+thirds) have voted for exactly the same ones:
+
+```bash
+cast send $CONTRACT "approve(uint256,(bytes32,address,uint64,address)[])" $VERSION \
+  "[($PUBLIC_KEY,$OPERATOR,$STAKE,$FEE_RECIPIENT)]"
+```
+
+`$VERSION` is the result of `version()`. A validator with a new public key is added, one with a known
+key is updated, and one with stake 0 is removed. Several changes can be passed at once, for example
+to replace a stolen key: remove the old one and add the new one with the same operator.
+
+Each validator set runs its own DAG, called an *epoch*. An epoch ends with the commit that contained
+the deciding vote. Nodes notice when they execute it and start the next epoch, so nothing has to be
+restarted. Commits that the old validators made after it are void, and their transactions get
+proposed again.
+
+To add a validator:
+
+1. Start its node with `--mysticeti.key` and let it sync. It runs as an observer.
+2. Make sure that it is among the `--trusted-peers` of enough other nodes.
+3. Vote. `mysticeti_status` shows its `authority` as soon as it takes part.
+
+Only add validators that are running: new ones count towards the quorum at once. If more than a third
+of the stake is offline afterwards, the chain stops, and no further vote is possible.
+
 ## Configuration
 
-The validator set is part of the genesis file, under `config.mysticeti`:
+The initial validators are part of the genesis file, under `config.mysticeti`. The genesis state has
+to contain the validator contract with the same ones; `rethticeti-testnet` takes care of that.
 
 ```json
 {
-  "validators": [{ "publicKey": "0x…", "stake": 1, "feeRecipient": "0x…" }],
+  "validators": [{ "publicKey": "0x…", "operator": "0x…", "stake": 1, "feeRecipient": "0x…" }],
   "leadersPerRound": 1,
   "gcDepth": 64,
   "maxBlockTransactions": 10000,
@@ -154,7 +187,8 @@ node observes), `--mysticeti.leader-timeout-ms`, `--mysticeti.min-round-interval
 
 ```bash
 cargo test
-scripts/e2e.py         # real nodes: crashes, quorum loss, lost databases, congestion, diverging state
+(cd contracts && forge test)
+scripts/e2e.py         # real nodes: crashes, quorum loss, lost databases, congestion, diverging state, new validators
 scripts/docker_e2e.py  # containers: partitions, frozen nodes, latency, packet loss, new addresses
 cargo bench -p mysticeti-consensus --bench consensus   # see BENCHMARKS.md
 ```
@@ -167,11 +201,14 @@ equivocating validators in simulated time. Failures print the seed that reproduc
 
 ## Limitations
 
-* The validator set is fixed at genesis. There is no staking, slashing or key rotation.
+* Validators are admitted by vote. There is no staking and no slashing.
+* Consensus parameters such as `gcDepth` are fixed at genesis.
+* New nodes trust all former validators: if more than two thirds of an old set collude, or their old
+  keys leak, they can show a different history to nodes that sync from genesis.
 * Consensus history is never pruned, and new nodes replay it from the start. There is no snapshot
-  sync, so `mysticeti.redb` grows by a few kilobytes per round even without transactions.
+  sync, so the `mysticeti` directory grows by a few kilobytes per round even without transactions.
 * Wrong state votes have no consequences for a validator other than being reported.
-* A validator that loses `mysticeti.redb` recovers its blocks from peers, but could sign
+* A validator that loses the `mysticeti` directory recovers its blocks from peers, but could sign
   conflicting ones until then. That is tolerated like any other fault, i.e. for less than a third
   of the stake at a time. Never run two nodes with the same key.
 * Blob transactions are rejected, and the Engine API is disabled.

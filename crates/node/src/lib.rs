@@ -3,7 +3,7 @@
 //! ```text
 //!  pool ──▶ payload ──▶ ┌──────────────────┐ ──▶ commits ──▶ executor ──▶ reth engine
 //!                       │ ConsensusService │      (store)
-//!  peers ◀─ mysticeti/2 │  drives a        │
+//!  peers ◀─ mysticeti/3 │  drives a        │
 //!           (RLPx)   ─▶ │  DagConsensus    │
 //!                       └──────────────────┘
 //! ```
@@ -13,6 +13,7 @@
 mod add_ons;
 mod config;
 mod cursor;
+mod epoch;
 mod executor;
 mod network;
 mod node;
@@ -20,6 +21,7 @@ mod payload;
 mod rpc;
 mod service;
 mod validation;
+mod validators;
 
 pub use add_ons::MysticetiAddOns;
 pub use config::{ChainConfig, GENESIS_KEY, GenesisValidator, MysticetiGenesis, load_key};
@@ -31,3 +33,4 @@ pub use network::{
 pub use node::{MysticetiArgs, MysticetiComponents, MysticetiNode};
 pub use rpc::{MysticetiApiServer, RpcBlockRef, RpcCommit, RpcStatus, RpcValidator};
 pub use validation::{MysticetiBlockConsensus, MysticetiConsensusBuilder};
+pub use validators::{VALIDATOR_SET_ADDRESS, validator_set_account};

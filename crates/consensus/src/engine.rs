@@ -223,7 +223,7 @@ impl<S: DagStore> Mysticeti<S> {
 
         // A block above the floor can only have been committed by a leader above the floor.
         let mut index = last_commit.as_ref().map_or(0, |commit| commit.index);
-        while index > 0 {
+        while index >= committee.first_commit() {
             let commit = store
                 .commit(index)?
                 .filter(|commit| commit.leader.round > floor);
@@ -355,12 +355,10 @@ impl<S: DagStore> Mysticeti<S> {
             .saturating_sub(self.committee.params().gc_depth);
         let timestamp_ms = self.commit_timestamp(leader);
         let blocks = self.dag.commit_history(leader, floor);
-        let (index, parent) = self
-            .last_commit
-            .as_ref()
-            .map_or((1, self.committee.id()), |(commit, digest)| {
-                (commit.index + 1, *digest)
-            });
+        let (index, parent) = self.last_commit.as_ref().map_or(
+            (self.committee.first_commit(), self.committee.id()),
+            |(commit, digest)| (commit.index + 1, *digest),
+        );
         let record = CommitRecord {
             index,
             parent,
@@ -552,7 +550,9 @@ impl<S: DagStore> DagConsensus for Mysticeti<S> {
             authority: self.signer.as_ref().map(|(index, _)| *index),
             round: self.clock.0,
             last_proposed_round: self.last_proposed_round(),
-            last_commit_index: commit.map_or(0, |(commit, _)| commit.index),
+            last_commit_index: commit.map_or(self.committee.first_commit() - 1, |(commit, _)| {
+                commit.index
+            }),
             last_commit_digest: commit.map_or(self.committee.id(), |(_, digest)| *digest),
             last_commit_round: commit.map_or(0, |(commit, _)| commit.leader.round),
             suspended_blocks: self.dag.suspended_len(),

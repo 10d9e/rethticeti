@@ -113,6 +113,30 @@ def check_agreement(nodes):
     return height
 
 
+VALIDATOR_SET = "0x4d79737469636574690000000000000000000001"
+
+
+def approve(operator_keys, changes, node=0):
+    """Votes for changes of the validator set. `changes` has the format of validator.json."""
+    version = int(rpc(node, "eth_call", {"to": VALIDATOR_SET, "data": "0x54fd4d50"}, "latest"), 16)
+    changes = ",".join("({publicKey},{operator},{stake},{feeRecipient})".format(**c) for c in changes)
+    for key in operator_keys:
+        subprocess.run(
+            ["cast", "send", "--rpc-url", f"http://127.0.0.1:{ports[node]}", "--private-key", key, "--async",
+             "--gas-limit", "2000000", VALIDATOR_SET,
+             "approve(uint256,(bytes32,address,uint64,address)[])", str(version), f"[{changes}]"],
+            check=True, capture_output=True)
+
+
+def epoch(node):
+    return rpc(node, "mysticeti_status")["epoch"]
+
+
+def wait_epoch(nodes, number):
+    for node in nodes:
+        wait(f"node{node} to enter epoch {number}", lambda: epoch(node) == number)
+
+
 def attested(node):
     return rpc(node, "mysticeti_status")["attestedBlock"] or 0
 

@@ -1,4 +1,4 @@
-//! Consensus transport: the `mysticeti/2` RLPx subprotocol.
+//! Consensus transport: the `mysticeti/3` RLPx subprotocol.
 //!
 //! Consensus messages share reth's encrypted p2p connections. Peers do not have to be validators:
 //! DAG blocks are signed by their author, so it does not matter who delivers them.
@@ -54,7 +54,7 @@ const INBOUND_QUEUE: usize = 4096;
 /// How long to wait for a peer that is supposed to dial us before dialing it ourselves.
 const DIAL_ANYWAY_AFTER: Duration = Duration::from_secs(15);
 
-/// A `mysticeti/2` message.
+/// A `mysticeti/3` message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConsensusMessage {
     /// New blocks, or the answer to [`Self::GetBlocks`]. Observers send empty ones as a sign of life.
@@ -72,10 +72,11 @@ impl ConsensusMessage {
     const COUNT: u8 = 4;
 
     fn protocol() -> Protocol {
-        Protocol::new(Capability::new_static("mysticeti", 2), Self::COUNT)
+        Protocol::new(Capability::new_static("mysticeti", 3), Self::COUNT)
     }
 
-    fn encoded(&self) -> BytesMut {
+    /// `epoch` is the one that the blocks in the message belong to.
+    fn encoded(&self, epoch: u64) -> BytesMut {
         let mut out = BytesMut::new();
         let (id, body): (u8, &dyn Encodable) = match self {
             Self::Blocks(blocks) => (0, blocks),
@@ -83,17 +84,19 @@ impl ConsensusMessage {
             Self::GetRange(cursor) => (2, cursor),
             Self::Range(blocks) => (3, blocks),
         };
-        out.reserve(1 + body.length());
+        out.reserve(9 + body.length());
         out.put_u8(id);
+        out.put_u64(epoch);
         body.encode(&mut out);
         out
     }
 
-    fn decode(mut buf: &[u8]) -> alloy_rlp::Result<Self> {
-        if buf.is_empty() {
+    fn decode(mut buf: &[u8]) -> alloy_rlp::Result<(u64, Self)> {
+        if buf.len() < 9 {
             return Err(alloy_rlp::Error::InputTooShort);
         }
         let id = buf.get_u8();
+        let epoch = buf.get_u64();
         let message = match id {
             0 => Self::Blocks(Decodable::decode(&mut buf)?),
             1 => Self::GetBlocks(Decodable::decode(&mut buf)?),
@@ -104,7 +107,7 @@ impl ConsensusMessage {
         if !buf.is_empty() {
             return Err(alloy_rlp::Error::UnexpectedLength);
         }
-        Ok(message)
+        Ok((epoch, message))
     }
 }
 
@@ -154,15 +157,15 @@ impl ConsensusPeers {
     }
 
     /// Queues a message. Returns `false` if the peer is gone or too slow.
-    pub(crate) fn send(&self, peer: &PeerId, message: &ConsensusMessage) -> bool {
+    pub(crate) fn send(&self, peer: &PeerId, epoch: u64, message: &ConsensusMessage) -> bool {
         let Some(outbound) = self.lock().get(peer).map(|peer| peer.outbound.clone()) else {
             return false;
         };
-        outbound.try_send(message.encoded()).is_ok()
+        outbound.try_send(message.encoded(epoch)).is_ok()
     }
 
-    pub(crate) fn broadcast(&self, message: &ConsensusMessage) {
-        let encoded = message.encoded();
+    pub(crate) fn broadcast(&self, epoch: u64, message: &ConsensusMessage) {
+        let encoded = message.encoded(epoch);
         for (peer, handle) in self.lock().iter() {
             if handle.outbound.try_send(encoded.clone()).is_err() {
                 trace!(target: "mysticeti::net", %peer, "Dropped broadcast to slow peer");
@@ -171,14 +174,15 @@ impl ConsensusPeers {
     }
 }
 
-/// Inbound messages together with their sender.
-pub(crate) type Inbound = mpsc::Receiver<(PeerId, ConsensusMessage)>;
+/// Sender, epoch and content.
+pub(crate) type InboundMessage = (PeerId, u64, ConsensusMessage);
+pub(crate) type Inbound = mpsc::Receiver<InboundMessage>;
 
 /// Announces the consensus protocol on every connection.
 #[derive(Clone, Debug)]
 pub struct ConsensusProtocol {
     peers: ConsensusPeers,
-    inbound: mpsc::Sender<(PeerId, ConsensusMessage)>,
+    inbound: mpsc::Sender<InboundMessage>,
     /// The other end of `inbound`, until the consensus service takes it.
     receiver: Arc<Mutex<Option<Inbound>>>,
     next_connection: Arc<AtomicU64>,
@@ -270,7 +274,7 @@ pub struct ConsensusConnection {
     peer: PeerId,
     connection: u64,
     peers: ConsensusPeers,
-    inbound: mpsc::Sender<(PeerId, ConsensusMessage)>,
+    inbound: mpsc::Sender<InboundMessage>,
     outbound: ReceiverStream<BytesMut>,
     conn: ProtocolConnection,
 }
@@ -285,9 +289,9 @@ impl Stream for ConsensusConnection {
                 return Poll::Ready(None);
             };
             match ConsensusMessage::decode(&message) {
-                Ok(message) => {
+                Ok((epoch, message)) => {
                     this.peers.heard_from(&this.peer);
-                    if this.inbound.try_send((this.peer, message)).is_err() {
+                    if this.inbound.try_send((this.peer, epoch, message)).is_err() {
                         trace!(target: "mysticeti::net", peer = %this.peer, "Inbound queue full");
                     }
                 }
@@ -360,6 +364,8 @@ where
         peers.backoff_durations.medium = Duration::from_secs(2);
         peers.backoff_durations.high = Duration::from_secs(4);
         peers.backoff_durations.max = Duration::from_secs(4);
+        // Also how long to wait before dialing a peer again that shut down properly.
+        peers.incoming_ip_throttle_duration = Duration::from_secs(1);
         // Peers given by name may start later than we do, or come back with another address.
         peers.trusted_nodes_resolution_interval = Duration::from_secs(5);
         peers.backoff_durations.low = Duration::from_secs(1);
@@ -455,8 +461,8 @@ mod tests {
             ConsensusMessage::Range(vec![]),
             ConsensusMessage::Range(vec![block]),
         ] {
-            let encoded = message.encoded();
-            assert_eq!(ConsensusMessage::decode(&encoded).unwrap(), message);
+            let encoded = message.encoded(7);
+            assert_eq!(ConsensusMessage::decode(&encoded).unwrap(), (7, message));
             for length in 0..encoded.len() {
                 assert!(ConsensusMessage::decode(&encoded[..length]).is_err());
             }
@@ -464,6 +470,6 @@ mod tests {
             trailing.put_u8(0);
             assert!(ConsensusMessage::decode(&trailing).is_err());
         }
-        assert!(ConsensusMessage::decode(&[4, 0xc0]).is_err());
+        assert!(ConsensusMessage::decode(&[4, 0, 0, 0, 0, 0, 0, 0, 0, 0xc0]).is_err());
     }
 }

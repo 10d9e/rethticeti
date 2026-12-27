@@ -38,7 +38,7 @@ impl Default for ProtocolParams {
 }
 
 /// Part of [`Committee::id`], so incompatible versions neither share databases nor networks.
-const PROTOCOL_VERSION: &[u8] = b"mysticeti/2";
+const PROTOCOL_VERSION: &[u8] = b"mysticeti/3";
 
 /// Smallest usable [`ProtocolParams::gc_depth`]: a leader has to be able to commit its wave.
 pub const MIN_GC_DEPTH: Round = 8;
@@ -83,13 +83,15 @@ pub enum InvalidBlock {
     TooLarge,
 }
 
-/// The fixed validator set of a chain.
+/// A validator set. It is fixed for one run of the protocol: to change it, stop at some commit and
+/// start over with an empty DAG and [`Committee::starting_at`] the next commit.
 #[derive(Clone, Debug)]
 pub struct Committee {
     id: B256,
     authorities: Vec<Authority>,
     total_stake: Stake,
     params: ProtocolParams,
+    first_commit: u64,
 }
 
 impl Committee {
@@ -143,7 +145,20 @@ impl Committee {
             authorities,
             total_stake,
             params,
+            first_commit: 1,
         })
+    }
+
+    /// Numbers commits from `index` instead of 1.
+    pub fn starting_at(mut self, index: u64) -> Self {
+        self.id = keccak256([self.id.as_slice(), &index.to_be_bytes()].concat());
+        self.first_commit = index;
+        self
+    }
+
+    /// Index of the first commit by this committee.
+    pub const fn first_commit(&self) -> u64 {
+        self.first_commit
     }
 
     /// Commits to the chain, the validator set and all protocol parameters.

@@ -1,6 +1,6 @@
 //! Generates keys, genesis and peer lists for a local or test network.
 
-use alloy_genesis::{ChainConfig, Genesis};
+use alloy_genesis::{ChainConfig, Genesis, GenesisAccount};
 use alloy_primitives::{Address, B256, U256, hex, keccak256};
 use clap::Parser;
 use eyre::{WrapErr, ensure};
@@ -10,7 +10,9 @@ use reth_ethereum::{
     network::config::{SecretKey, rng_secret_key},
 };
 use reth_network_peers::NodeRecord;
-use rethticeti_node::{GENESIS_KEY, GenesisValidator, MysticetiGenesis};
+use rethticeti_node::{
+    GENESIS_KEY, GenesisValidator, MysticetiGenesis, VALIDATOR_SET_ADDRESS, validator_set_account,
+};
 use std::{
     fs,
     io::Write,
@@ -22,7 +24,8 @@ use std::{
 /// Creates the files needed to run a test network.
 ///
 /// The genesis funds the publicly known "test test ... junk" development accounts, so the result
-/// must not be used for anything of value.
+/// must not be used for anything of value. It also funds the operators of the validators, whose keys
+/// are in `operator.key`.
 #[derive(Debug, Parser)]
 struct Args {
     /// Directory to create. Must not exist yet.
@@ -30,6 +33,10 @@ struct Args {
     out: PathBuf,
     #[arg(long, default_value_t = 4)]
     validators: u16,
+    /// Nodes that have a validator key and an operator account, but have to be voted in first. They
+    /// come after the observers.
+    #[arg(long, default_value_t = 0)]
+    candidates: u16,
     /// Additional nodes without a validator key.
     #[arg(long, default_value_t = 0)]
     observers: u16,
@@ -59,20 +66,34 @@ fn main() -> eyre::Result<()> {
 
     let mut validators = Vec::new();
     let mut enodes = Vec::new();
-    for index in 0..args.validators + args.observers {
+    let mut operators = Vec::new();
+    for index in 0..args.validators + args.observers + args.candidates {
         let dir = args.out.join(format!("node{index}"));
         fs::create_dir(&dir)?;
-        if index < args.validators {
+        if index < args.validators || index >= args.validators + args.observers {
             let secret = B256::from(rand::random::<[u8; 32]>());
             let public_key =
                 B256::from(SigningKey::from_bytes(&secret.0).verifying_key().to_bytes());
             write_secret(&dir.join("validator.key"), secret.as_slice())?;
-            validators.push(GenesisValidator {
+            let operator_key: SecretKey = rng_secret_key();
+            write_secret(&dir.join("operator.key"), &operator_key.to_secret_bytes())?;
+            // Node IDs are uncompressed public keys, of which an address is the hash.
+            let id = NodeRecord::from_secret_key((args.ip, 0).into(), &operator_key).id;
+            let validator = GenesisValidator {
                 public_key,
+                operator: Address::from_word(keccak256(id)),
                 stake: 1,
                 // Nobody holds the key; replace it to collect fees.
                 fee_recipient: Address::from_word(keccak256(public_key)),
-            });
+            };
+            operators.push(validator.operator);
+            fs::write(
+                dir.join("validator.json"),
+                serde_json::to_string_pretty(&validator)?,
+            )?;
+            if index < args.validators {
+                validators.push(validator);
+            }
         }
         let p2p_key: SecretKey = rng_secret_key();
         write_secret(&dir.join("p2p.key"), &p2p_key.to_secret_bytes())?;
@@ -93,7 +114,7 @@ fn main() -> eyre::Result<()> {
         enodes.push(enode);
     }
 
-    let genesis = genesis(&args, validators)?;
+    let genesis = genesis(&args, validators, &operators)?;
     // Catches configuration errors now instead of at node startup.
     rethticeti_node::ChainConfig::from_chain_spec(&ChainSpec::from(genesis.clone()))?;
     fs::write(
@@ -105,7 +126,18 @@ fn main() -> eyre::Result<()> {
     Ok(())
 }
 
-fn genesis(args: &Args, validators: Vec<GenesisValidator>) -> eyre::Result<Genesis> {
+fn genesis(
+    args: &Args,
+    validators: Vec<GenesisValidator>,
+    operators: &[Address],
+) -> eyre::Result<Genesis> {
+    // Development accounts and the system contracts of the enabled hardforks.
+    let mut alloc = DEV.genesis().alloc.clone();
+    alloc.insert(VALIDATOR_SET_ADDRESS, validator_set_account(&validators));
+    for operator in operators {
+        let funds = GenesisAccount::default().with_balance(U256::from(10).pow(U256::from(20)));
+        alloc.insert(*operator, funds);
+    }
     let params = mysticeti_consensus::ProtocolParams::default();
     let consensus = MysticetiGenesis {
         validators,
@@ -142,8 +174,7 @@ fn genesis(args: &Args, validators: Vec<GenesisValidator>) -> eyre::Result<Genes
         config,
         timestamp: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
         gas_limit: args.gas_limit,
-        // Development accounts and the system contracts of the enabled hardforks.
-        alloc: DEV.genesis().alloc.clone(),
+        alloc,
         ..Default::default()
     })
 }

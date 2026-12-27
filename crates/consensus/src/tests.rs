@@ -511,3 +511,43 @@ fn malformed_blocks_are_rejected() {
         Err(InvalidBlock::Signature)
     );
 }
+
+#[test]
+fn commits_can_start_at_any_index() {
+    struct Nothing;
+    impl crate::PayloadSource for Nothing {
+        fn select(&mut self, _: Round) -> Vec<Bytes> {
+            vec![]
+        }
+        fn on_commit(&mut self, _: &crate::CommittedSubDag) {}
+    }
+    use crate::DagConsensus;
+
+    let first = committee_with(&[1], ProtocolParams::default()).unwrap();
+    let id = first.id();
+    let committee = std::sync::Arc::new(first.starting_at(10));
+    assert_ne!(committee.id(), id);
+    let store = std::sync::Arc::new(crate::RedbStore::in_memory(committee.id()).unwrap());
+    let timing = crate::Timing {
+        leader_timeout_ms: 1,
+        min_round_interval_ms: 1,
+    };
+    let key = keys(1).remove(0);
+    let new = || {
+        crate::Mysticeti::new(committee.clone(), timing, Some(key.clone()), store.clone()).unwrap()
+    };
+    let mut engine = new();
+    assert_eq!(engine.status().last_commit_index, 9);
+    let mut commits = vec![];
+    for now in 1..20 {
+        engine.try_propose(now * 10, &mut Nothing).unwrap();
+        commits.extend(engine.try_commit(now * 10).unwrap());
+    }
+    assert!(commits.len() > 5);
+    assert_eq!(commits[0].record.parent, committee.id());
+    for (index, commit) in (10..).zip(&commits) {
+        assert_eq!(commit.record.index, index);
+    }
+    // Also after a restart.
+    assert_eq!(new().status(), engine.status());
+}

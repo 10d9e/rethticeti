@@ -4,11 +4,12 @@
 Needs built binaries (`cargo build`, or `--release` with PROFILE=release) and foundry's `cast` for
 signing. Uses the ports of scripts/localnet.sh, so stop a running localnet first or set PORT_OFFSET.
 
-    scripts/e2e.py [failures] [congestion] [divergence] [split]     default: all
+    scripts/e2e.py [failures] [congestion] [divergence] [split] [membership]     default: all
 """
 
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -58,6 +59,13 @@ def failures():
     transfer(40, everyone)
     check_agreement(everyone)
 
+    step("an ordinary restart, it reconnects within seconds")
+    localnet("stop-node", 3)
+    localnet("start-node", 3)
+    wait_progress_when_up([3])
+    wait("node3 to connect to everyone",
+         lambda: rpc(3, "mysticeti_status")["consensusPeers"] == len(everyone) - 1, timeout=8)
+
     step("two of four validators down: the chain halts without forking")
     localnet("stop-node", 2, "KILL")
     localnet("stop-node", 3, "KILL")
@@ -92,7 +100,7 @@ def failures():
     # Longer than the window in which sync may run ahead of execution.
     wait("a long history", lambda: commits(0) > 400, timeout=60)
     localnet("stop-node", 3)
-    (Path(env["LOCALNET_DIR"]) / "node3/data/mysticeti.redb").unlink()
+    (Path(env["LOCALNET_DIR"]) / "node3/data/mysticeti/epoch-0.redb").unlink()
     localnet("start-node", 3)
     target = commits(0)
     wait("node3 to sync", lambda: commits(3) >= target)
@@ -136,7 +144,7 @@ def repair(node):
     """The recovery that the README describes: keep the consensus database only."""
     (data(node) / "genesis.json").unlink()
     for path in (data(node) / "data").iterdir():
-        if path.name != "mysticeti.redb":
+        if path.name != "mysticeti":
             shutil.rmtree(path) if path.is_dir() else path.unlink()
 
 
@@ -246,7 +254,106 @@ def split():
     env["EXTRA_ARGS"] = ROUND_ARGS
 
 
-scenarios = {scenario.__name__: scenario for scenario in [failures, congestion, divergence, split]}
+def membership():
+    """Nodes 0 to 3 are validators, 4 is an observer, 5 has a key but is not a validator yet."""
+    everyone = [0, 1, 2, 3, 4, 5]
+    ports[5] = ports[0] + 5
+    step("start network with a candidate")
+    env["TESTNET_ARGS"] = "--candidates 1"
+    localnet("start", VALIDATORS, OBSERVERS)
+    del env["TESTNET_ARGS"]
+    wait_progress_when_up(everyone)
+    read = lambda node, name: (data(node) / name).read_text().strip()
+    operator = {node: read(node, "operator.key") for node in [0, 1, 2, 3, 5]}
+    operator = {node: key if key.startswith("0x") else "0x" + key for node, key in operator.items()}
+    validator = {node: json.loads(read(node, "validator.json")) for node in operator}
+    keys = lambda node: [v["publicKey"] for v in rpc(node, "mysticeti_committee")]
+    authority = lambda node: rpc(node, "mysticeti_status")["authority"]
+    assert authority(5) is None
+
+    step("two of four votes are not enough")
+    approve([operator[0], operator[1]], [validator[5]])
+    transfer(20, everyone)
+    wait_progress(everyone, 20)
+    assert epoch(0) == 0
+
+    step("the third vote adds the candidate")
+    approve([operator[2]], [validator[5]])
+    wait_epoch(everyone, 1)
+    for node in everyone:
+        assert keys(node) == [validator[i]["publicKey"] for i in [0, 1, 2, 3, 5]]
+    assert authority(5) == 4
+    wait_progress(everyone)
+    transfer(40, everyone)
+    wait_attested(everyone, check_agreement(everyone))
+
+    step("it really takes part: with node 3 down, four of five are needed")
+    localnet("stop-node", 3, "KILL")
+    alive = [0, 1, 2, 4, 5]
+    transfer(20, alive)
+    wait_progress(alive)
+
+    localnet("start-node", 3)
+    wait_progress_when_up([3])
+
+    step("replace the key of node 1, which misses the change")
+    localnet("stop-node", 1)
+    # Only the generator can derive public keys here, so take a key pair from an unused network.
+    spare = Path(env["LOCALNET_DIR"]).with_name("spare")
+    subprocess.run([str(ROOT / "scripts/localnet.sh"), "create", "1"], check=True,
+                   env=dict(env, LOCALNET_DIR=str(spare)), stdout=subprocess.DEVNULL)
+    old = validator[1]
+    new = dict(old, publicKey=json.loads((spare / "node0/validator.json").read_text())["publicKey"])
+    shutil.copy(spare / "node0/validator.key", data(1) / "validator.key")
+    approve([operator[i] for i in [0, 2, 3, 5]], [dict(old, stake=0), new])
+    wait_epoch([0, 2, 3, 4, 5], 2)
+    localnet("start-node", 1)
+    wait_progress_when_up([1])
+    wait_epoch([1], 2)
+    assert authority(1) == 4 and old["publicKey"] not in keys(0)
+    transfer(40, everyone)
+    wait_attested(everyone, check_agreement(everyone))
+
+    step("kill -9 everything around the change that removes node 0")
+    approve([operator[i] for i in [1, 2, 3, 5]], [dict(validator[0], stake=0)])
+    delay = random.uniform(0, 0.5)
+    time.sleep(delay)
+    with ThreadPoolExecutor(len(everyone)) as pool:
+        list(pool.map(lambda node: localnet("stop-node", node, "KILL"), everyone))
+    entered = [(data(node) / "log").read_text().count("Validator set changed epoch=3") for node in everyone]
+    print(f"    killed {delay:.2f}s after the votes, epoch 3 had started on {sum(entered)} of 6 nodes")
+    localnet("start")
+    for node in everyone:
+        wait(f"node{node}", lambda: rpc(node, "mysticeti_status"))
+    wait_progress(everyone)
+    if epoch(0) == 2:
+        # The votes were lost with the transaction pools.
+        approve([operator[i] for i in [1, 2, 3, 5]], [dict(validator[0], stake=0)])
+    wait_epoch(everyone, 3)
+    assert authority(0) is None and len(keys(0)) == 4
+    transfer(40, everyone)
+    wait_attested(everyone, check_agreement(everyone))
+
+    step("the removed validator is not needed any more")
+    localnet("stop-node", 0)
+    ports[0], first = ports[1], ports[0]  # approve() and others talk to node 0 by default.
+    wait_progress([1, 2, 3, 4, 5])
+    ports[0] = first
+    localnet("start-node", 0)
+    wait_progress_when_up([0])
+
+    step("a wiped observer follows the chain through all epochs")
+    localnet("stop-node", 4)
+    shutil.rmtree(data(4) / "data")
+    localnet("start-node", 4)
+    wait_epoch([4], 3)
+    target = commits(1)
+    wait("node4 to sync", lambda: commits(4) >= target)
+    transfer(20, everyone)
+    wait_attested(everyone, check_agreement(everyone))
+
+
+scenarios = {scenario.__name__: scenario for scenario in [failures, congestion, divergence, split, membership]}
 selected = [scenarios[name] for name in sys.argv[1:]] or list(scenarios.values())
 began = time.time()
 workdir = Path(tempfile.mkdtemp(prefix="rethticeti-e2e-"))
